@@ -94,7 +94,7 @@ class HotkeyListener:
         self._armed = True          # False докато клавишът е задържан (без авто-повторение)
         self._swallow_up = False    # погълни и key-up, ако key-down е бил погълнат
         self._passing = False       # текущото натискане се пропуска към програмата на преден план
-        self._release_returned = _ReturnedEventLeakFix() if IS_MAC else None
+        self._release_returned = _ReturnedEventLeakFix()   # само за macOS (_mac_intercept)
 
     # ------------------------------------------------------------------ API
     def start(self) -> None:
