@@ -30,6 +30,52 @@ def _mac_listener_class():
     return TapListener
 
 
+class _ReturnedEventLeakFix:
+    """Компенсира изтичане на памет в PyObjC (видяно в 12.2.x): C-обвивката на callback-а на
+    CGEventTap не освобождава Python референцията към върнатия обект. Така всеки CGEvent,
+    който пропуснем към macOS, остава в паметта завинаги – ~0,5 KB на натиснат клавиш,
+    стотици MB след дни работа.
+
+    Затова преди връщане отнемаме една референция (Py_DecRef) – нетният резултат е като при
+    коректна обвивка. За да не отнемем повече от нужното, ако бъдеща версия на PyObjC
+    поправи грешката, първо проверяваме: оставяме едно върнато събитие без компенсация и
+    при следващо събитие гледаме броя Python референции към него. 3 (нашата + аргументът на
+    getrefcount + изтеклата) → има изтичане и компенсираме; иначе не правим нищо."""
+
+    LEAKED_REFCOUNT = 3
+
+    def __init__(self):
+        self.state = "probe"          # "probe" → "fix" | "off"
+        self._probe = None
+
+    def __call__(self, event):
+        """Вика се точно преди event да бъде върнат от callback-а; връща event."""
+        if event is None or self.state == "off":
+            return event
+        try:
+            if self.state == "fix":
+                _py_decref(event)
+            elif self._probe is None:
+                self._probe = event
+            elif self._probe is not event:
+                import sys
+                count = sys.getrefcount(self._probe)
+                self._probe = None
+                self.state = "fix" if count == self.LEAKED_REFCOUNT else "off"
+                log.info("CGEvent leak check: refcount %s → compensation %s", count, self.state)
+                if self.state == "fix":
+                    _py_decref(event)
+        except Exception:
+            log.debug("CGEvent leak fix failed – disabled", exc_info=True)
+            self.state, self._probe = "off", None
+        return event
+
+
+def _py_decref(obj) -> None:
+    import ctypes
+    ctypes.pythonapi.Py_DecRef(ctypes.py_object(obj))
+
+
 class HotkeyListener:
     def __init__(self, hotkey: dict, callback, busy_check=None, passthrough_check=None):
         self.hotkey = hotkey
@@ -48,6 +94,7 @@ class HotkeyListener:
         self._armed = True          # False докато клавишът е задържан (без авто-повторение)
         self._swallow_up = False    # погълни и key-up, ако key-down е бил погълнат
         self._passing = False       # текущото натискане се пропуска към програмата на преден план
+        self._release_returned = _ReturnedEventLeakFix() if IS_MAC else None
 
     # ------------------------------------------------------------------ API
     def start(self) -> None:
@@ -181,6 +228,10 @@ class HotkeyListener:
 
     # ---------------------------------------------------------------- macOS
     def _mac_intercept(self, event_type, event):
+        result = self._mac_filter(event_type, event)
+        return None if result is None else self._release_returned(result)
+
+    def _mac_filter(self, event_type, event):
         import Quartz
 
         if event_type in (Quartz.kCGEventTapDisabledByTimeout, Quartz.kCGEventTapDisabledByUserInput):
